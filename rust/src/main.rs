@@ -426,7 +426,23 @@ fn main() {
     let figs: Vec<(Vec<Fig>, usize, usize)> = if fig_pages.iter().all(Option::is_none) {
         vec![]
     } else {
-        fig_raw.into_iter().zip(&slots).zip(&fig_pages).map(|(((sz, b), s), g)| g.as_ref().map_or((vec![], 0, 0), |g| fig_jpegs(g, &fit_boxes(&sz, b, slot_pt(s, cfg.dpi))))).collect()
+        // #132: where the input page itself places its pictures; only when the output page is the input page, uncut and unturned
+        let placed: Vec<Vec<[f32; 4]>> = par_pages(&data, n, |p, i| {
+            let same = figc[i][0] && !cfg.crop && !cfg.deskew && metas[i].rot == 0 && metas[i].angle == 0.0 && matches!(plans[i], Plan::Whole);
+            let mut v = vec![if same { picture_rects(p) } else { vec![] }];
+            v.resize(nslots(&plans[i]), vec![]);
+            v
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        let page = |((((sz, b, cap), s), g), im): (((FigPage, &Slot), &Option<[Rgb; 2]>), Vec<[f32; 4]>)| {
+            let Some(g) = g else { return (vec![], 0, 0) };
+            let pt = slot_pt(s, cfg.dpi);
+            let caps: Vec<Caption> = cap.into_iter().filter_map(|(own, c)| fit_boxes(&sz, vec![c], pt, 0.0).pop().map(|c| (own, c))).collect();
+            fig_jpegs(g, &fit_boxes(&sz, b, pt, FIG_PAD_PT), &caps, &im)
+        };
+        fig_raw.into_iter().zip(&slots).zip(&fig_pages).zip(placed).map(page).collect()
     };
     let (flat, grown): (usize, usize) = figs.iter().fold((0, 0), |(a, b), f| (a + f.1, b + f.2));
     let figs: Vec<Vec<Fig>> = figs.into_iter().map(|f| f.0).collect();
@@ -2486,10 +2502,15 @@ struct Fig {
     data: Vec<u8>,
 }
 
+/// #132: a figure's caption or footnote box; true = MinerU calls it `image_caption`/`chart_caption`, false = a footnote.
+type Caption = (bool, [f32; 4]);
+/// (page_size, figure body boxes, captions and footnotes of figures), in MinerU's pt.
+type FigPage = (Vec<f32>, Vec<[f32; 4]>, Vec<Caption>);
+
 /// #114: MinerU's pages in order as (page_size, figure boxes in MinerU's pt); fit_boxes puts them on the output pages.
 /// Only `image`/`chart` bodies: captions and footnotes are text, tables read better in 1-bit. Page count or size mismatch:
 /// no figures (mineru_text warns about the same files).
-fn mineru_fig_pages(files: &[String]) -> Vec<(Vec<f32>, Vec<[f32; 4]>)> {
+fn mineru_fig_pages(files: &[String]) -> Vec<FigPage> {
     let mut pages = vec![];
     for f in files {
         let j = json(&std::fs::read(f).unwrap_or_else(|e| die(&format!("{f}: {e}")))).unwrap_or_else(|| die(&format!("{f}: not valid JSON")));
@@ -2498,19 +2519,26 @@ fn mineru_fig_pages(files: &[String]) -> Vec<(Vec<f32>, Vec<[f32; 4]>)> {
     pages
 }
 
-/// One `pdf_info` page: (page_size, figure body boxes in MinerU's pt).
-fn fig_boxes(p: &J) -> (Vec<f32>, Vec<[f32; 4]>) {
-    let bodies = p.arr("para_blocks").iter().filter(|b| matches!(b.str("type"), "image" | "chart")).flat_map(|b| b.arr("blocks"));
-    let boxes = bodies.filter(|b| b.str("type").ends_with("_body")).filter_map(|b| b.nums("bbox")).filter(|v| v.len() == 4).map(|v| [v[0], v[1], v[2], v[3]]);
-    (p.nums("page_size").unwrap_or_default(), boxes.collect())
+/// One `pdf_info` page.
+fn fig_boxes(p: &J) -> FigPage {
+    let (mut boxes, mut caps) = (vec![], vec![]);
+    for b in p.arr("para_blocks").iter().filter(|b| matches!(b.str("type"), "image" | "chart")).flat_map(|b| b.arr("blocks")) {
+        let Some(&[x0, y0, x1, y1]) = b.nums("bbox").as_deref() else { continue };
+        match b.str("type").rsplit('_').next() {
+            Some("body") => boxes.push([x0, y0, x1, y1]),
+            Some(k @ ("caption" | "footnote")) => caps.push((k == "caption", [x0, y0, x1, y1])),
+            _ => {}
+        }
+    }
+    (p.nums("page_size").unwrap_or_default(), boxes, caps)
 }
 
-/// MinerU pt -> output pt, padded and clamped to the page; none when the page sizes differ by more than 2 pt (like mineru_text).
-fn fit_boxes(sz: &[f32], b: Vec<[f32; 4]>, (pw, ph): (f32, f32)) -> Vec<[f32; 4]> {
+/// MinerU pt -> output pt, padded by `p` and clamped to the page; none when the page sizes differ by more than 2 pt (like mineru_text).
+fn fit_boxes(sz: &[f32], b: Vec<[f32; 4]>, (pw, ph): (f32, f32), p: f32) -> Vec<[f32; 4]> {
     if sz.len() != 2 || (sz[0] - pw).abs() > 2.0 || (sz[1] - ph).abs() > 2.0 {
         return vec![];
     }
-    let (sx, sy, p) = (pw / sz[0], ph / sz[1], FIG_PAD_PT);
+    let (sx, sy) = (pw / sz[0], ph / sz[1]);
     b.iter().map(|b| [(b[0] * sx - p).max(0.0), (b[1] * sy - p).max(0.0), (b[2] * sx + p).min(pw), (b[3] * sy + p).min(ph)]).filter(|b| b[2] > b[0] && b[3] > b[1]).collect()
 }
 
@@ -2637,20 +2665,119 @@ fn grow_box(g: &Rgb, lum: &[i32], b: [usize; 4], step: usize) -> [usize; 4] {
     e
 }
 
+// #132: what stops or completes the growth. Measured on 164 of #126's judged sides (docs/mineru-figures.md).
+const FIG_SAME_IOU: f32 = 0.85; // MinerU's box is this placed picture (JEPPE 0.95-0.98, every other judged box at most 0.22)
+const FIG_LIGHT_TEXT: i32 = 60; // caption letters this much lighter than their ground are gone in 1-bit (Fought 75-87; a photo's noise 18-21)
+
+/// Shared area of two boxes over the area of both.
+fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let area = |r: [f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let i = area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+    i / (area(a) + area(b) - i).max(f32::MIN_POSITIVE)
+}
+
+fn union(a: [usize; 4], b: [usize; 4]) -> [usize; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// #132: is the text in box `c` lighter than its ground? 1-bit whitens a mid-tone ground, and white letters with it.
+fn light_text(lum: &[i32], w: usize, c: [usize; 4]) -> bool {
+    let mut v: Vec<i32> = (c[1]..c[3]).flat_map(|y| lum[y * w + c[0]..y * w + c[2]].iter().copied()).collect();
+    if v.is_empty() {
+        return false;
+    }
+    v.sort_unstable();
+    let at = |q: usize| v[(v.len() - 1) * q / 100];
+    at(98) - at(50) >= FIG_LIGHT_TEXT && at(98) - at(50) > at(50) - at(2)
+}
+
+/// #132: `figs` = (MinerU's box, grown box) in px. A side that grew into a caption grew through the panel both stand on.
+/// Dark letters read well in 1-bit: the box goes back to MinerU's (image_caption only: MinerU calls the labels inside
+/// Gyldendal's tiles and Kopierne p11's text footnotes, and those tiles are the picture). Light letters only exist in the
+/// colour cut: the box takes in the whole caption, and boxes sharing it become one, so no white gap cuts the text.
+fn settle_captions(lum: &[i32], w: usize, figs: &mut Vec<([usize; 4], [usize; 4])>, caps: &[(bool, [usize; 4])]) {
+    let hit = |a: [usize; 4], c: [usize; 4]| a[2].min(c[2]) > a[0].max(c[0]) + 2 && a[3].min(c[3]) > a[1].max(c[1]) + 2;
+    for &(own, c) in caps {
+        let grew_in = |f: &([usize; 4], [usize; 4])| hit(f.1, c) && !hit(f.0, c);
+        if light_text(lum, w, c) {
+            let on: Vec<usize> = (0..figs.len()).filter(|&i| grew_in(&figs[i])).collect();
+            let Some(&first) = on.first() else { continue };
+            figs[first] = on.iter().fold((figs[first].0, c), |m, &i| (union(m.0, figs[i].0), union(m.1, figs[i].1)));
+            for &i in on[1..].iter().rev() {
+                figs.remove(i);
+            }
+        } else if own {
+            figs.iter_mut().filter(|f| grew_in(f)).for_each(|f| f.1 = f.0);
+        }
+    }
+}
+
+/// #132: the pictures the page itself places, in pt from its top left; not a scan's page-sized image.
+struct Placed {
+    w: f64,
+    h: f64,
+    rects: Vec<[f32; 4]>,
+}
+
+impl<'a> Device<'a> for Placed {
+    fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
+    fn set_blend_mode(&mut self, _: BlendMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+    fn draw_glyph(&mut self, _: &Glyph<'a>, _: Affine, _: Affine, _: &Paint<'a>, _: &GlyphDrawMode) {}
+    fn draw_image(&mut self, image: Image<'a, '_>, t: Affine) {
+        let bb = t.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, image.width() as f64, image.height() as f64));
+        let r = [bb.x0.max(0.0), bb.y0.max(0.0), bb.x1.min(self.w), bb.y1.min(self.h)];
+        if r[2] > r[0] && r[3] > r[1] && (r[2] - r[0]) * (r[3] - r[1]) < SCAN_IMAGE_SHARE * self.w * self.h {
+            self.rects.push(r.map(|v| v as f32));
+        }
+    }
+    fn pop_clip_path(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+}
+
+// ponytail: a clip that hides part of a picture is not read; such a picture rarely matches MinerU's box and then just grows as before
+fn picture_rects(page: &Page) -> Vec<[f32; 4]> {
+    let (w, h) = page.render_dimensions();
+    let mut dev = Placed { w: w as f64, h: h as f64, rects: vec![] };
+    let ic = InterpreterCache::new();
+    let mut ctx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0.0, 0.0, w as f64, h as f64), &ic, page.xref(), InterpreterSettings::default());
+    interpret_page(page, &mut ctx, &mut dev);
+    dev.rects
+}
+
 /// #114: the boxes (output pt) cut from the output page's colour `[at JPEG_DPI, at FIG_TEST_DPI]` (#126), as q65 4:2:0
 /// JPEGs like #76's colour pages. #126: each box grown to the picture's edge on the FIG_TEST_DPI page first.
+/// #132: a box that grew but is one of the page's own `placed` pictures takes that picture's edge instead; `caps`: settle_captions.
 /// #124: boxes that are line art without colour are left out. Returns (figures, boxes left out, boxes grown).
-fn fig_jpegs([g, t]: &[Rgb; 2], boxes: &[[f32; 4]]) -> (Vec<Fig>, usize, usize) {
+fn fig_jpegs([g, t]: &[Rgb; 2], boxes: &[[f32; 4]], caps: &[Caption], placed: &[[f32; 4]]) -> (Vec<Fig>, usize, usize) {
     let (s, ts) = (JPEG_DPI / 72.0, FIG_TEST_DPI / 72.0);
     let px = |v: f32, k: f32, max: u32, f: fn(f32) -> f32| (f(v * k).max(0.0) as usize).min(max as usize);
     let tl = lum(t);
     let (mut figs, mut dropped, mut grown) = (vec![], 0, 0);
-    for b in boxes {
-        let tb = [px(b[0], ts, t.w, f32::floor), px(b[1], ts, t.h, f32::floor), px(b[2], ts, t.w, f32::ceil), px(b[3], ts, t.h, f32::ceil)];
+    let to_t = |b: [f32; 4]| [px(b[0], ts, t.w, f32::floor), px(b[1], ts, t.h, f32::floor), px(b[2], ts, t.w, f32::ceil), px(b[3], ts, t.h, f32::ceil)];
+    let (mut own, mut grow) = (vec![], vec![]);
+    for &b in boxes {
+        let bare = [b[0] + FIG_PAD_PT, b[1] + FIG_PAD_PT, b[2] - FIG_PAD_PT, b[3] - FIG_PAD_PT];
+        let tb = to_t(b);
         if tb[2] <= tb[0] || tb[3] <= tb[1] {
             continue;
         }
         let gb = grow_box(t, &tl, tb, (FIG_GROW_STEP_PT * ts).ceil() as usize);
+        // only a box that grew needs the page's own word for where the picture ends
+        let best = placed.iter().filter(|_| gb != tb).map(|&p| (iou(bare, p), p)).max_by(|a, b| a.0.total_cmp(&b.0));
+        match best {
+            Some((o, p)) if o >= FIG_SAME_IOU => own.push((p, to_t(p), to_t(p))),
+            _ => grow.push((tb, gb)),
+        }
+    }
+    let caps: Vec<(bool, [usize; 4])> = caps.iter().map(|&(k, c)| (k, to_t(c))).collect();
+    settle_captions(&tl, t.w as usize, &mut grow, &caps);
+    // a side that did not move keeps MinerU's (padded) edge in pt, not the test page's pixel
+    let edge = |tb: [usize; 4], k: usize| boxes.iter().find(|&&b| to_t(b)[k] == tb[k]).map_or(tb[k] as f32 / ts, |b| b[k]);
+    let all = own.into_iter().chain(grow.into_iter().map(|(tb, gb)| ([0, 1, 2, 3].map(|k| edge(tb, k)), tb, gb)));
+    for (b, tb, gb) in all {
         grown += (gb != tb) as usize;
         let tw = t.w as usize;
         let cut: Vec<u8> = (gb[1]..gb[3]).flat_map(|y| t.px[(y * tw + gb[0]) * 3..(y * tw + gb[2]) * 3].iter().copied()).collect();
@@ -2773,11 +2900,11 @@ mod tests {
     #[test]
     fn mineru_fig_boxes() {
         let j = json(br#"{"page_size":[100,200],"para_blocks":[{"type":"image","blocks":[{"type":"image_body","bbox":[1,10,50,60]},{"type":"image_caption","bbox":[1,62,50,70]}]},{"type":"table","blocks":[{"type":"table_body","bbox":[0,100,90,150]}]},{"type":"text","bbox":[0,0,9,9]}]}"#).unwrap();
-        let (sz, b) = fig_boxes(&j);
-        assert_eq!(b, vec![[1.0, 10.0, 50.0, 60.0]]);
+        let (sz, b, caps) = fig_boxes(&j);
+        assert_eq!((&b, caps), (&vec![[1.0, 10.0, 50.0, 60.0]], vec![(true, [1.0, 62.0, 50.0, 70.0])]));
         let p = FIG_PAD_PT;
-        assert_eq!(fit_boxes(&sz, b.clone(), (100.0, 200.0)), vec![[0.0, 10.0 - p, 50.0 + p, 60.0 + p]]);
-        assert!(fit_boxes(&sz, b, (200.0, 100.0)).is_empty());
+        assert_eq!(fit_boxes(&sz, b.clone(), (100.0, 200.0), p), vec![[0.0, 10.0 - p, 50.0 + p, 60.0 + p]]);
+        assert!(fit_boxes(&sz, b, (200.0, 100.0), p).is_empty());
     }
 
     // #124: black-and-white line art is dropped; a flat grey area or real colour is kept.
@@ -2832,6 +2959,36 @@ mod tests {
         };
         let l = lum(&g);
         assert_eq!(grow_box(&g, &l, [20, 20, 60, 60], 3)[2], 60);
+    }
+
+    // #132: growth into a caption. Dark letters: back to MinerU's box, but only for a caption, not a footnote. Light
+    // letters: two boxes sharing the caption become one that holds all of it.
+    #[test]
+    fn fig_box_and_captions() {
+        let (w, cap) = (100usize, [10, 60, 90, 70]);
+        let page = |ground: i32, ink: i32| (0..w * w).map(|i| if (60..70).contains(&(i / w)) && i % 5 == 0 { ink } else { ground }).collect::<Vec<i32>>();
+        let two = vec![([10, 10, 40, 50], [10, 10, 40, 75]), ([60, 10, 90, 50], [60, 10, 90, 75])];
+        let run = |l: Vec<i32>, own| {
+            let mut f = two.clone();
+            settle_captions(&l, w, &mut f, &[(own, cap)]);
+            f
+        };
+        assert!(run(page(200, 20), true).iter().all(|f| f.0 == f.1));
+        assert_eq!(run(page(200, 20), false), two);
+        assert_eq!(run(page(160, 240), false), vec![([10, 10, 90, 50], [10, 10, 90, 75])]);
+    }
+
+    // #132: a box that is the page's own picture ends at that picture, though haze goes on beyond it.
+    #[test]
+    fn fig_box_takes_placed_picture() {
+        let page = |dpi: f32| {
+            let n = (100.0 * dpi / 72.0) as u32;
+            Rgb { w: n, h: n, px: (0..n * n).flat_map(|i| if i % n > n / 5 { [200, 40, (i % 7) as u8 * 20] } else { [255; 3] }).collect() }
+        };
+        let g = [page(JPEG_DPI), page(FIG_TEST_DPI)];
+        let b = |placed: &[[f32; 4]]| fig_jpegs(&g, &[[27.0, 27.0, 73.0, 73.0]], &[], placed).0[0].b;
+        assert!(b(&[[30.0, 30.0, 70.0, 70.0]]).iter().zip([30.0, 30.0, 70.0, 70.0]).all(|(a, b)| (a - b).abs() < 0.5));
+        assert!(b(&[[0.0, 0.0, 70.0, 70.0]])[2] > 73.0); // another picture: grows as before
     }
 
     #[test]
