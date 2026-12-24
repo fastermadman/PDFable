@@ -92,6 +92,26 @@ and gives neither text nor figures. Upload: Allan Poulsen 2 602 344 B instead of
   A grey scan strip that runs to the page edge is grown into
   (Læremidler p65). Very dark tiles (Gyldendal Historie/Madkundskab: max-min 9-17, luminance 52-74) are neither colour
   nor flat mid-tone and do not grow.
+- **What stops or completes the growth (#132):** three rules, each for one cause found behind the "bad" sides above.
+  1. *The page's own picture edge.* A box that grew, but overlaps a picture the input PDF places by IoU >= 0.85
+     (`FIG_SAME_IOU`), takes that picture's edge. JEPPE p2/p3: the haze is a decorative image behind the photos. JEPPE
+     0.95-0.98, every other judged box at most 0.22. Only when the output page is the input page (no turn, crop, split or
+     deskew); boxes that did not grow are left alone.
+  2. *Dark caption.* Growth into an `image_caption`/`chart_caption` with dark letters puts the whole box back to MinerU's:
+     the letters are sharp in 1-bit. Not for footnotes: MinerU calls the labels inside Gyldendal's tiles and Kopierne p11's
+     text `image_footnote`; stopping there would undo 10 good sides (8 + 2).
+  3. *Light caption.* Letters at least 60 levels lighter than their ground (`FIG_LIGHT_TEXT`) are gone in 1-bit: Fought's
+     captions are white on grey-mauve, and p6 and p16 have 0 % black pixels there. The "bad" growth was what kept them, so
+     the box takes in the whole caption and boxes sharing one caption become one figure.
+  Unchanged on purpose: Kopierne p9's handle (the grey is the drawing's own door, not haze), Haase p2's skull, Ingemann p7.
+- **Result of #132** (27 MinerU files, main d8ce4c5 vs this, `tests/figure-boxes.py`): 22 files byte-identical, among
+  them Gyldendal, Kopierne, Haase and both Allan layouts; no figure lost. Changed: JEPPE p2/p3 haze gone (1 237 465 ->
+  1 222 583 B; the 1-bit page's black specks from the same background image now show), Produktiv læring p2 blue field gone
+  (1 835 823 -> 1 827 662 B), Fought p6/p13/p20 one whole panel each (35 -> 31 figures, by joining; 3 440 874 -> 3 405 222 B),
+  Læremidler p175 a diagram no longer grows over its neighbour (11 971 891 -> 11 943 775 B), Fælles mål p31 loses the grey
+  ground behind the name over a portrait, the name stays in 1-bit (11 191 140 -> 11 190 450 B). Allan with the geometry flags:
+  16 figures, none changed, measured on 2d26575 because its layout no longer fits main's page size since #152 (583x736 pt
+  against 523x724), so a new MinerU run is needed to use it on main.
 - **Line art:** `fig_is_line_art` on the grown box, cut from the `FIG_TEST_DPI` colour page. Without geometry flags that page
   is the same hayro render #124 measured (a zero-angle straighten is an exact shift); with `--deskew` it is bilinearly
   straightened, which the 13-file measurement above did not cover.
