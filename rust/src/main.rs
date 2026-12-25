@@ -153,6 +153,7 @@ struct Meta {
     conf: f32, // own detector's confidence; 1 when not measured (forced turn, vector, no --rotate) (#52, #158)
     angle: f32,
     w: i64,
+    h: i64,
     trim: Option<[i64; 4]>, // x0 y0 x1 y1
     cand: bool,
     gutter: Option<(i64, i64)>, // x, width
@@ -178,7 +179,7 @@ fn follows_document(rot: u32, conf: f32, q: u32) -> bool {
 enum Plan {
     Whole,
     Box([i64; 4]),
-    Split([i64; 4], i64),
+    Split([i64; 4], [i64; 4]), // left and right half; left's x1 and right's x0 are the gutter
 }
 
 fn main() {
@@ -340,7 +341,7 @@ fn main() {
     for p in &plans {
         match *p {
             Plan::Box([x0, y0, x1, y1]) => (tw, th) = (tw.max(x1 - x0), th.max(y1 - y0)),
-            Plan::Split([x0, y0, x1, y1], gx) => (tw, th) = (tw.max(gx - x0).max(x1 - gx), th.max(y1 - y0)),
+            Plan::Split(l, r) => (tw, th) = (tw.max(l[2] - l[0]).max(r[2] - r[0]), th.max(l[3] - l[1]).max(r[3] - r[1])),
             Plan::Whole => {}
         }
     }
@@ -538,7 +539,7 @@ fn measure(page: &Page, i: usize, cfg: &Cfg, force_rot: Option<u32>) -> Meta {
     let (w, h) = (g.w as i64, g.h as i64);
     let kk = k as i64;
     let wide = w as f64 / h as f64 >= DOUBLE_AR_MIN;
-    let mut m = Meta { rot, conf, angle, w, cand: wide && !(vector && cfg.split == Split::Auto), vector, ..Default::default() };
+    let mut m = Meta { rot, conf, angle, w, h, cand: wide && !(vector && cfg.split == Split::Auto), vector, ..Default::default() };
     let mut bx = (0, flat.w);
     let (fw, fh) = (flat.w, flat.h);
     if cfg.crop || cfg.split != Split::Off {
@@ -599,6 +600,42 @@ fn single_box(own: [i64; 4], med: [i64; 4]) -> [i64; 4] {
     if ((own[2] - own[0]) as f64) < OWN_BOX_MIN_FRAC * (med[2] - med[0]) as f64 { med } else { own }
 }
 
+/// #163: a box much smaller than the file's typical one (median per single page, left half, right half) has cut off
+/// text or page numbers. It grows to the typical size, within its page or half; nothing is ever shrunk (#164).
+const GROW_BOX_MIN_FRAC: f64 = 0.85;
+fn grow(a0: i64, a1: i64, typical: f64, lim0: i64, lim1: i64) -> (i64, i64) {
+    if (a1 - a0) as f64 >= GROW_BOX_MIN_FRAC * typical {
+        return (a0, a1);
+    }
+    let (lim0, lim1) = (lim0.min(a0), lim1.max(a1));
+    let g = (typical - (a1 - a0) as f64) as i64;
+    let lo = (a0 - g / 2).max(lim0);
+    let hi = (a1 + g - (a0 - lo)).min(lim1);
+    ((lo - (typical - (hi - lo) as f64).max(0.0) as i64).max(lim0), hi)
+}
+fn grow_small_boxes(plans: &mut [Plan], metas: &[Meta]) {
+    // (group, box, its x limits, page height)
+    let mut boxes: Vec<(usize, &mut [i64; 4], (i64, i64), i64)> = vec![];
+    for (p, m) in plans.iter_mut().zip(metas) {
+        match p {
+            Plan::Box(b) => boxes.push((0, b, (0, m.w), m.h)),
+            Plan::Split(l, r) => {
+                let gx = r[0];
+                boxes.push((1, l, (0, gx), m.h));
+                boxes.push((2, r, (gx, m.w), m.h));
+            }
+            Plan::Whole => {}
+        }
+    }
+    let typical = [0, 1, 2].map(|g| {
+        [0, 1].map(|d| median(boxes.iter().filter(|b| b.0 == g).map(|b| (b.1[d + 2] - b.1[d]) as f64).collect()).unwrap_or(0.0))
+    });
+    for (g, b, (x0, x1), h) in boxes {
+        (b[0], b[2]) = grow(b[0], b[2], typical[g][0], x0, x1);
+        (b[1], b[3]) = grow(b[1], b[3], typical[g][1], 0, h);
+    }
+}
+
 /// Port of the bash between-passes step: median single-page box, median gutter position, per-page plan.
 /// Returns the plans and the pages that look double but got no trusted gutter.
 fn plan(metas: &[Meta], cfg: &Cfg) -> (Vec<Plan>, Vec<usize>) {
@@ -616,7 +653,7 @@ fn plan(metas: &[Meta], cfg: &Cfg) -> (Vec<Plan>, Vec<usize>) {
         None
     };
     let mut review = vec![];
-    let plans = metas
+    let mut plans: Vec<Plan> = metas
         .iter()
         .enumerate()
         .map(|(i, m)| {
@@ -636,7 +673,7 @@ fn plan(metas: &[Meta], cfg: &Cfg) -> (Vec<Plan>, Vec<usize>) {
                     if x1 <= gx {
                         x1 = (gx + (gx - x0)).min(m.w);
                     }
-                    return Plan::Split([x0, y0, x1, y1], gx);
+                    return Plan::Split([x0, y0, gx, y1], [gx, y0, x1, y1]);
                 }
                 review.push(i);
             }
@@ -647,6 +684,9 @@ fn plan(metas: &[Meta], cfg: &Cfg) -> (Vec<Plan>, Vec<usize>) {
             }
         })
         .collect();
+    if cfg.crop {
+        grow_small_boxes(&mut plans, metas);
+    }
     (plans, review)
 }
 
@@ -676,11 +716,11 @@ fn finish(page: &Page, i: usize, m: &Meta, plan: Plan, (tw, th): (i64, i64), col
     let boxes = match plan {
         Plan::Whole => vec![[0, 0, w, h]],
         Plan::Box(b) => vec![b],
-        Plan::Split([x0, y0, x1, y1], gx) => vec![[x0, y0, gx, y1], [gx, y0, x1, y1]],
+        Plan::Split(l, r) => vec![l, r],
     };
     // #76: the colour slots are the whole slot (page or half up to the gutter), same rotation, split and deskew, no box
     let whole = match plan {
-        Plan::Split(_, gx) => vec![[0, 0, gx, h], [gx, 0, w, h]],
+        Plan::Split(_, r) => vec![[0, 0, r[0], h], [r[0], 0, w, h]],
         _ => vec![[0, 0, w, h]],
     };
     let planes = col.iter().any(|&c| c).then(|| colour_planes(page, m, JPEG_DPI));
@@ -2882,6 +2922,15 @@ fn write_slots(pages: &[Slot], dpi: f32, texts: &[Vec<TextLine>], figs: &[Vec<Fi
 mod tests {
     use super::*;
 
+    #[test]
+    fn grow_small_box() {
+        assert_eq!(grow(100, 990, 1000.0, 0, 2000), (100, 990)); // 89 %: left alone
+        assert_eq!(grow(0, 1500, 1000.0, 0, 2000), (0, 1500)); // larger: never shrunk
+        assert_eq!(grow(400, 800, 1000.0, 0, 2000), (100, 1100)); // grows around itself
+        assert_eq!(grow(1500, 1900, 1000.0, 0, 2000), (1000, 2000)); // the page edge pushes it the other way
+        assert_eq!(grow(100, 300, 1000.0, 0, 600), (0, 600)); // no more than the page
+    }
+
     // Round trip through the whole I/O layer: bitmap -> G4 -> PDF -> hayro -> extraction path -> same bitmap,
     // at the right page size. Covers encoder polarity, DecodeParms, MediaBox/dpi and the Probe fit check.
     // #113: layout.json shape (nested blocks, equations skipped, escapes) and a paragraph-sized box cut into rows.
@@ -3151,7 +3200,7 @@ mod tests {
     fn colour_pages_list_and_slot() {
         assert_eq!(parse_colour_pages("12,3a,4b"), vec![(11, None), (2, Some(0)), (3, Some(1))]);
         assert!(parse_colour_pages("none").is_empty());
-        let plans = [Plan::Whole, Plan::Split([0, 0, 2, 2], 1), Plan::Split([0, 0, 2, 2], 1)];
+        let plans = [Plan::Whole, Plan::Split([0, 0, 1, 2], [1, 0, 2, 2]), Plan::Split([0, 0, 1, 2], [1, 0, 2, 2])];
         assert_eq!(colour_list(&[[true, false], [true, false], [true, true]], &plans), "1,2a,3");
         assert_eq!(colour_list(&[[false; 2]; 3], &plans), "none");
         // slot bigger than the canvas (at JPEG_DPI): pixels kept, page size = canvas
