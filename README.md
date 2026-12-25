@@ -67,7 +67,7 @@ $B --rotate --crop --split auto --deskew reading-list.pdf
 | Flag | What it does |
 |---|---|
 | `--rotate` | Detects pages lying on their side or upside down and rotates them upright (built in; the shell script uses Tesseract). A page the detector is unsure of follows the rest of the document. |
-| `--crop` | Trims scanner/microfilm borders. Trims each page to its text block (dark scanner borders are ignored), then centres every page on a canvas the size of the largest text block, so all pages come out the same size. |
+| `--crop` | Trims scanner/microfilm borders. Trims each page to its text block (dark scanner borders are ignored; a box much smaller than the file's typical one is widened to it), then centres every page on a canvas the size of the largest text block, so all pages come out the same size. |
 | `--split auto\|off\|N%` | Cuts two-page spreads into separate pages. `auto` detects double pages and the gutter (spine) position per page, using the document-wide median as a fallback for pages it isn't sure about. `N%` (e.g. `--split 52%`) skips detection and forces the gutter at that position on every double-shaped page — use it when `auto` gets a document wrong. Default `off`. |
 | `--deskew` | Straightens each resulting page (small-angle rotation), after splitting. |
 | `--classify` | Writes nothing; prints one letter per page: `D` (digital: the page draws visible text, at least 30 glyphs or no page-sized image) or `S` (scan: no visible text, or a few glyphs such as a page number on a page-sized image). Invisible OCR text does not count, so a scan with an OCR layer is `S`. For callers that want to leave digital PDFs alone (ItsWiz #281). |
