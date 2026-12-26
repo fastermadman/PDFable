@@ -54,6 +54,9 @@ $B --colour-pages 3,7b scan.pdf             # text mode, but page 3 and the righ
 $B scan.pdf out.pdf 65                      # bolder text (threshold %, default 60)
 ```
 
+To follow a run from another program, the Rust binary takes `--progress FILE|-` and writes JSON lines: see
+[docs/progress.md](docs/progress.md).
+
 ### Preprocessing (rotate, crop, split, deskew)
 
 Scans that are rotated 90°, contain two book pages per PDF page, or are skewed give bad results
