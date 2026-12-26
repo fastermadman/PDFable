@@ -15,7 +15,7 @@ with pictures.
 | Mode | For | How | Typical result |
 |---|---|---|---|
 | `text` (default) | pure text scans: typewriter, print | 300 dpi, 1-bit Group4 | 55–85% smaller in tests |
-| `images` | books with pictures/diagrams | 150 dpi colour JPEG | varies; skipped if not smaller |
+| `images` | books with pictures/diagrams | 150 dpi colour JPEG | varies; skipped if not smaller (not when rotate/crop/split/deskew is on) |
 
 `text` drops colour and greytones on purpose — don't use it on books with figures.
 Both modes turn pages into images, which is fine for scans (they have no text layer to lose) but not
@@ -51,6 +51,8 @@ B=rust/target/release/pdfable            # after ./build.sh (or cargo build --re
 $B scan.pdf                                 # text mode
 MODE=images $B book.pdf                     # colour mode (same as --colour-pages all)
 $B --colour-pages 3,7b scan.pdf             # text mode, but page 3 and the right half of page 7 in colour
+$B --rotate --crop --split auto --deskew --colour-pages all scan.pdf   # colour only, same geometry as the 1-bit pages
+$B --colour-pages all --colour-dpi 300 --colour-quality 90 book.pdf    # sharper, bigger (default 150 / 65)
 $B scan.pdf out.pdf 65                      # bolder text (threshold %, default 60)
 ```
 

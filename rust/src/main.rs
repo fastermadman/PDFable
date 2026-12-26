@@ -2,6 +2,8 @@
 // deskew -> 1-bit -> CCITT G4 PDF out. Same CLI as pdfable.sh (text mode):
 //   pdfable [--rotate] [--crop] [--split auto|off|N%] [--deskew] [--colour-pages LIST|all|none] input.pdf [output.pdf] [threshold%=60] [dpi=300]
 // MODE=images (as pdfable.sh) = --colour-pages all: every page colour JPEG, default output <input>.shrunk.pdf.
+// With all pages in colour (#82) each page has the 1-bit page's geometry (rotate, crop box, split, deskew, canvas, size in pt), with
+// nothing thresholded or whitened. --colour-dpi N (default 150) and --colour-quality 1-100 (default 65) set its JPEG.
 // PROGRESS_FILE=<path>: one line per finished page is appended (droplet). --page-count input.pdf prints the page count.
 // --progress FILE|- (#141) writes progress and results as JSON lines (docs/progress.md, src/progress.rs).
 // --text input.pdf (#134, experiment) prints Markdown from the PDF's own text layer, with ItsWiz's page markers; a report per page
@@ -142,7 +144,9 @@ struct Cfg {
     timing: bool,
     tess: bool, // PDFABLE_OSD=tesseract: the old detector
     colour: Vec<(usize, Option<usize>)>, // #76 --colour-pages: input page (0-based), slot (None = all slots)
-    colour_all: bool, // --colour-pages all / MODE=images: every slot a JPEG page, and the "not smaller" gate applies
+    colour_all: bool, // --colour-pages all / MODE=images: every slot a JPEG page, cut like its 1-bit slot (#82)
+    colour_dpi: f32, // --colour-dpi: those pages' resolution (the page size in pt stays the 1-bit page's)
+    colour_q: u8, // --colour-quality
     copy: Option<String>, // #82 --colour-copy FILE: a second, colour PDF with exactly the 1-bit pages' geometry
     mineru: Vec<String>, // #113 --mineru layout.json (repeatable, in page order): MinerU's text as an invisible layer
     mineru_figs: bool, // #114 --mineru-figures auto|off: auto (default) also draws MinerU's figures in colour from the input
@@ -205,6 +209,8 @@ fn main() {
         tess: std::env::var("PDFABLE_OSD").as_deref() == Ok("tesseract"),
         colour: vec![],
         colour_all: false,
+        colour_dpi: JPEG_DPI,
+        colour_q: 65,
         copy: None,
         mineru: vec![],
         mineru_figs: true,
@@ -244,6 +250,8 @@ fn main() {
                 Some(l) => (cfg.colour, cfg.colour_all) = (parse_colour_pages(l), false),
                 None => die("--colour-pages LIST|all|none"),
             },
+            "--colour-dpi" => cfg.colour_dpi = it.next().and_then(|s| s.parse().ok()).filter(|d| (36.0..=600.0).contains(d)).unwrap_or_else(|| die("--colour-dpi 36-600")),
+            "--colour-quality" => cfg.colour_q = it.next().and_then(|s| s.parse().ok()).filter(|q| (1..=100).contains(q)).unwrap_or_else(|| die("--colour-quality 1-100")),
             "--colour-copy" => cfg.copy = Some(it.next().cloned().unwrap_or_else(|| die("--colour-copy FILE"))),
             "--mineru" => cfg.mineru.push(it.next().cloned().unwrap_or_else(|| die("--mineru layout.json"))),
             "--mineru-figures" => cfg.mineru_figs = match it.next().map(String::as_str) {
@@ -265,6 +273,9 @@ fn main() {
     }
     if cfg.copy.is_some() && (cfg.colour_all || !cfg.colour.is_empty()) {
         die("--colour-copy cannot be combined with --colour-pages or MODE=images");
+    }
+    if !cfg.colour_all && (cfg.colour_dpi != JPEG_DPI || cfg.colour_q != 65) {
+        die("--colour-dpi and --colour-quality need --colour-pages all or MODE=images");
     }
     let input = pos.first().unwrap_or_else(|| die("usage: pdfable [--rotate] [--crop] [--split auto|off|N%] [--deskew] [--colour-pages LIST|all|none] input.pdf [output.pdf] [threshold%] [dpi]"));
     let suffix = if cfg.colour_all { "shrunk" } else { "1bit" };
@@ -400,25 +411,39 @@ fn main() {
     // #82: the colour copy is placed like compose places the 1-bit slots, so work out the canvas before compose consumes them
     let lay = cfg.crop.then(|| canvas(&slots));
     let anchors: Vec<[usize; 2]> = slots.iter().map(|s| s.3).collect();
-    let copy_pages = cfg.copy.as_ref().map(|_| copies.into_iter().zip(&anchors).map(|(k, &a)| place_rgb(&k.unwrap(), a, lay, 1.0)).collect::<Vec<Rgb>>());
+    let k = if cfg.colour_all { cfg.colour_dpi / cfg.dpi } else { 1.0 };
+    let placed_copies: Option<Vec<Rgb>> = (cfg.copy.is_some() || cfg.colour_all).then(|| copies.into_iter().zip(&anchors).map(|(c, &a)| place_rgb(&c.unwrap(), a, lay, k)).collect());
+    let (copy_pages, all_pages) = if cfg.colour_all { (None, placed_copies) } else { (placed_copies, None) };
     // #126: the figure colour placed the same way, at its own dpi
     let fig_pages: Vec<Option<[Rgb; 2]>> =
         figcol.into_iter().zip(&anchors).map(|(f, &a)| f.map(|[hi, lo]| [place_rgb(&hi, a, lay, JPEG_DPI / cfg.dpi), place_rgb(&lo, a, lay, FIG_TEST_DPI / cfg.dpi)])).collect();
     let pages: Vec<(u32, u32, Vec<u8>)> =
-        if cfg.crop { compose(slots, &colour.iter().map(Option::is_some).collect::<Vec<_>>()) } else { slots.into_iter().map(|(w, h, g, _)| (w, h, g)).collect() };
+        if cfg.crop { compose(slots, &colour.iter().map(|c| cfg.colour_all || c.is_some()).collect::<Vec<_>>()) } else { slots.into_iter().map(|(w, h, g, _)| (w, h, g)).collect() };
     let t2 = Instant::now();
     if cfg.timing {
         eprintln!("pass A {} ms, pass B {} ms", (t1 - t0).as_millis(), (t2 - t1).as_millis());
     }
 
-    let slots: Vec<Slot> = pages
-        .into_iter()
-        .zip(colour)
-        .map(|((w, h, g4), c)| match c {
-            Some(rgb) => colour_slot(&rgb, (w, h), cfg.dpi),
-            None => Slot::G4(w, h, g4),
-        })
-        .collect();
+    let slots: Vec<Slot> = match all_pages {
+        // #82: same page size in pt as the 1-bit page, whatever --colour-dpi is
+        Some(rgbs) => pages
+            .iter()
+            .zip(rgbs)
+            .map(|(&(w, h, _), g)| {
+                // ponytail: 4:4:4 from q90 (as the colour copy), 4:2:0 below; a --colour-subsampling option if that is wrong
+                let s = if cfg.colour_q >= 90 { jpeg_encoder::SamplingFactor::F_1_1 } else { jpeg_encoder::SamplingFactor::F_2_2 };
+                Slot::Jpeg { w: g.w, h: g.h, data: encode_jpeg_with(&g, cfg.colour_q, s), pt: (w as f32 * 72.0 / cfg.dpi, h as f32 * 72.0 / cfg.dpi) }
+            })
+            .collect(),
+        None => pages
+            .into_iter()
+            .zip(colour)
+            .map(|((w, h, g4), c)| match c {
+                Some(rgb) => colour_slot(&rgb, (w, h), cfg.dpi),
+                None => Slot::G4(w, h, g4),
+            })
+            .collect(),
+    };
     if let (Some(path), Some(pages)) = (&cfg.copy, copy_pages) {
         // no "not smaller" gate: the copy is temporary input for MinerU. Same page size in pt as the 1-bit pages.
         // ponytail: pages are encoded one after the other; per-page threads if a book takes too long
@@ -463,7 +488,9 @@ fn main() {
     }
     let pdf = write_slots(&slots, cfg.dpi, &texts, &figs);
     let (in_len, out_len) = (data.len(), pdf.len());
-    if out_len >= in_len && cfg.colour.is_empty() && cfg.mineru.is_empty() {  // #76: colour pages were asked for, so a bigger file is expected
+    // #76: colour pages were asked for, so a bigger file is expected; #82: so is a colour run that changes the geometry
+    let geometry_asked = cfg.colour_all && (cfg.rotate || cfg.crop || cfg.deskew || cfg.split != Split::Off);
+    if out_len >= in_len && cfg.colour.is_empty() && cfg.mineru.is_empty() && !geometry_asked {
         say!("Not smaller ({in_len} B is already small) — no file written");
         progress::result(None, in_len, out_len, &[]);
         return;
@@ -737,9 +764,11 @@ fn finish(page: &Page, i: usize, m: &Meta, plan: Plan, (tw, th): (i64, i64), col
         Plan::Split(_, r) => vec![[0, 0, r[0], h], [r[0], 0, w, h]],
         _ => vec![[0, 0, w, h]],
     };
-    let planes = col.iter().any(|&c| c).then(|| colour_planes(page, m, JPEG_DPI));
+    // #82: all pages in colour: the page is the colour copy's cut at --colour-dpi, not #76's whole slot
+    let planes = (!cfg.colour_all && col.contains(&true)).then(|| colour_planes(page, m, JPEG_DPI));
     // #82: the colour copy: the same page at the output dpi, cut, straightened and cropped exactly like the grey slot
-    let cplanes = cfg.copy.is_some().then(|| colour_planes(page, m, cfg.dpi));
+    let cdpi = if cfg.colour_all { cfg.colour_dpi } else { cfg.dpi };
+    let cplanes = (cfg.copy.is_some() || cfg.colour_all).then(|| colour_planes(page, m, cdpi));
     // #126: the same for MinerU's figures, at the two dpi they are cut and tested at (only pages that have figures)
     let fplanes = figc.contains(&true).then(|| [JPEG_DPI, FIG_TEST_DPI].map(|d| (d / cfg.dpi, colour_planes(page, m, d))));
     let tight = cfg.crop;
@@ -782,10 +811,11 @@ fn finish(page: &Page, i: usize, m: &Meta, plan: Plan, (tw, th): (i64, i64), col
             };
             let extra = |bx: [usize; 4]| {
                 let fig = fplanes.as_ref().filter(|_| figc[slot]).map(|f| f.each_ref().map(|(k, p)| cut(p, *k, bx)));
-                (cplanes.as_ref().map(|p| cut(p, 1.0, bx)), fig)
+                (cplanes.as_ref().map(|p| cut(p, cdpi / cfg.dpi, bx)), fig)
             };
             if grey_only_size && col[slot] {
-                return ((cw as u32, ch as u32, vec![], [0, 0]), colour, None, None);
+                let (copy, fig) = extra([0, 0, cw, ch]);
+                return ((cw as u32, ch as u32, vec![], [0, 0]), colour, copy, fig);
             }
             let mut c = rotate(&s, angle, cw, ch, 1.0);
             if cfg.slot_flat {
@@ -3072,7 +3102,7 @@ mod tests {
     fn test_cfg(rotate: bool, split: Split, dpi: f32) -> Cfg {
         Cfg {
             rotate, crop: true, deskew: false, split, thresh: 60.0, dpi, adpi: f32::MAX, slot_flat: false, deskew_first: false,
-            ink_gutter: false, keep_d: 4.0, whitened: false, timing: false, tess: false, colour: vec![], colour_all: false, copy: None, mineru: vec![], mineru_figs: true,
+            ink_gutter: false, keep_d: 4.0, whitened: false, timing: false, tess: false, colour: vec![], colour_all: false, colour_dpi: JPEG_DPI, colour_q: 65, copy: None, mineru: vec![], mineru_figs: true,
         }
     }
 
