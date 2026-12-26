@@ -252,6 +252,11 @@ found the cause at once. The #45 idea ("darker than text is not text") did not a
   without the "nothing beyond" rule erased the music staves on Stemmen sang p11 (a staff is a thin piece as long as the text block).
   Numbers in the PR. A ruled table with nothing below it would still lose its last rule (not seen).
 
+- **Broken margin lines (#165).** The thin scanner-edge line is often many pieces, each under the 60 % span. `clear_broken_lines`
+  chains thin vertical pieces and runs last, on the kept ink: run before `keep_box`, removing the line shrank the text block and a
+  chapter number in the margin was dropped. Vertical only: turned a quarter, words chain into "lines" and text was erased.
+  White paper is required on the inner side (a picture's dark border). Still left: lines whose chained pieces span too little.
+
 ## Ideas to test (from #8, unverified: from web search/descriptions, not source-read)
 
 1. **Spine-shadow signal.** Scan Tailor Advanced reportedly combines text evidence with a separate

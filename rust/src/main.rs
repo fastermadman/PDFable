@@ -72,6 +72,16 @@ const BAND_MIN_HEIGHT_FRAC: f64 = 0.6;
 const BAND_MAX_WIDTH_FRAC: f64 = 0.3;
 const BAND_ZONE_FRAC: f64 = 0.35;
 const BAND_CLOSE: usize = 3; // px at the output dpi
+// Broken scanner-edge line (#165): pieces each at least this tall (fraction of the height; no glyph is), this narrow and
+// 4x taller than wide, chained when this close sideways and lengthwise; the chain must span BAND_MIN_HEIGHT_FRAC of the
+// kept box,
+// cover CHAIN_COVER_FRAC and have white paper CHAIN_GAP_FRAC wide on its inner side.
+const CHAIN_PIECE_FRAC: f64 = 0.04;
+const CHAIN_PIECE_WIDTH_FRAC: f64 = 0.04;
+const CHAIN_DX_FRAC: f64 = 0.02;
+const CHAIN_DY_FRAC: f64 = 0.25;
+const CHAIN_COVER_FRAC: f64 = 0.35;
+const CHAIN_GAP_FRAC: f64 = 0.02;
 const CROP_MIN_DENSITY: f64 = 0.03;
 const CROP_MAX_DENSITY: f64 = 0.55;
 const CROP_MIN_RUN: f64 = 0.005;
@@ -866,6 +876,7 @@ fn finish(page: &Page, i: usize, m: &Meta, plan: Plan, (tw, th): (i64, i64), col
                         y1 = y1.max((e[3] + py).min(c.h as i64) as usize);
                     }
                 }
+                clear_broken_lines(&mut bits, c.w, c.h, y1 - y0);
                 let (w, h) = (x1 - x0, y1 - y0);
                 let mut packed = vec![0u8; w.div_ceil(8) * h];
                 for y in 0..h {
@@ -1649,10 +1660,9 @@ fn rotate(g: &Img, deg: f32, cw: usize, ch: usize, fill: f32) -> Img {
     Img { w: cw, h: ch, px }
 }
 
-/// A spine shadow, book edge or the rules next to it (#53) is one connected piece running most of the slot height,
-/// often slanted or bowed; text never is. Whiten such pieces in the outer zone of the slot.
-// ponytail: whitens the piece only; a crop or an alignment step (#55) would also move the text
-fn clear_vertical_bands(bits: &mut [bool], w: usize, h: usize, lone: bool) {
+/// The ink with pinholes closed, its connected pieces and each piece's box [x0, x1, y0, y1].
+#[allow(clippy::type_complexity)]
+fn closed_pieces(bits: &[bool], w: usize, h: usize) -> (Vec<bool>, Vec<u32>, Vec<(u32, f64, f64)>, Vec<[usize; 4]>) {
     let r = BAND_CLOSE;
     // close pinholes: dilate by r, sideways then down
     let mut d = vec![false; w * h];
@@ -1678,6 +1688,89 @@ fn clear_vertical_bands(bits: &mut [bool], w: usize, h: usize, lone: bool) {
             }
         }
     }
+    (c, lab, comps, bb)
+}
+
+/// #165: the same line in short pieces, none long enough for the rule below. Chain thin pieces that follow each other in an
+/// outer zone and whiten a chain that spans the page, has (almost) no ink outside it and white paper inside it. Runs last,
+/// on the kept ink, so what keep_box keeps and the page size do not change. Vertical only: turned a quarter, words and text
+/// lines are thin pieces too.
+fn clear_broken_lines(bits: &mut [bool], w: usize, h: usize, kept_h: usize) {
+    let (c, lab, comps, bb) = closed_pieces(bits, w, h);
+    let (wf, hf) = (w as f64, h as f64);
+    let apart = |a0: usize, a1: usize, b0: usize, b1: usize| b0.saturating_sub(a1).max(a0.saturating_sub(b1)) as f64;
+    let mut hit = vec![false; comps.len()];
+    for right in [false, true] {
+        let cand: Vec<usize> = (0..bb.len())
+            .filter(|&i| {
+                let b = bb[i];
+                comps[i].0 > 0 && {
+                    let (bw, bh) = ((b[1] - b[0] + 1) as f64, (b[3] - b[2] + 1) as f64);
+                    bh >= CHAIN_PIECE_FRAC * hf && bh >= 4.0 * bw && bw < CHAIN_PIECE_WIDTH_FRAC * wf
+                        && if right { b[0] as f64 > (1.0 - BAND_ZONE_FRAC) * wf } else { (b[1] as f64) < BAND_ZONE_FRAC * wf }
+                }
+            })
+            .collect();
+        let mut seen = vec![false; cand.len()];
+        for s in 0..cand.len() {
+            if seen[s] {
+                continue;
+            }
+            seen[s] = true;
+            let mut chain = vec![cand[s]];
+            let mut k = 0;
+            while k < chain.len() {
+                let a = bb[chain[k]];
+                for (t, &j) in cand.iter().enumerate() {
+                    let b = bb[j];
+                    if !seen[t] && apart(a[0], a[1], b[0], b[1]) <= CHAIN_DX_FRAC * wf && apart(a[2], a[3], b[2], b[3]) <= CHAIN_DY_FRAC * hf {
+                        seen[t] = true;
+                        chain.push(j);
+                    }
+                }
+                k += 1;
+            }
+            let mut rows = vec![false; h];
+            chain.iter().for_each(|&j| rows[bb[j][2]..=bb[j][3]].fill(true));
+            let top = chain.iter().map(|&j| bb[j][2]).min().unwrap_or(0);
+            let bottom = chain.iter().map(|&j| bb[j][3]).max().unwrap_or(0);
+            // against the kept box, not the slot: the slot has blank paper below a short page
+            let kh = kept_h as f64;
+            if ((bottom - top + 1) as f64) < BAND_MIN_HEIGHT_FRAC * kh || (rows.iter().filter(|&&r| r).count() as f64) < CHAIN_COVER_FRAC * kh {
+                continue;
+            }
+            // ink of anything else past the chain's outer side (its own short dashes lie within), or close on its inner side
+            // (a picture's dark border), means it is not a line in the margin
+            let outer = if right { chain.iter().map(|&j| bb[j][1]).max() } else { chain.iter().map(|&j| bb[j][0]).min() }.unwrap_or(0);
+            let ink: usize = chain.iter().map(|&j| comps[j].0 as usize).sum();
+            let other = |x: usize, y: usize| bits[y * w + x] && c[y * w + x] && !cand.contains(&(lab[y * w + x] as usize));
+            let beyond = (0..w * h).filter(|&i| if right { i % w > outer } else { i % w < outer }).filter(|&i| other(i % w, i / w)).count();
+            let gap = (CHAIN_GAP_FRAC * wf) as usize;
+            let inside: usize = chain
+                .iter()
+                .map(|&j| {
+                    let b = bb[j];
+                    let xs = if right { b[0].saturating_sub(gap)..b[0] } else { b[1] + 1..(b[1] + 1 + gap).min(w) };
+                    (b[2]..=b[3]).map(|y| xs.clone().filter(|&x| other(x, y)).count()).sum::<usize>()
+                })
+                .sum();
+            if (beyond + inside) * 20 <= ink {
+                chain.iter().for_each(|&j| hit[j] = true);
+            }
+        }
+    }
+    for i in 0..w * h {
+        if bits[i] && c[i] && hit[lab[i] as usize] {
+            bits[i] = false;
+        }
+    }
+}
+
+/// A spine shadow, book edge or the rules next to it (#53) is one connected piece running most of the slot height,
+/// often slanted or bowed; text never is. Whiten such pieces in the outer zone of the slot.
+// ponytail: whitens the piece only; a crop or an alignment step (#55) would also move the text
+fn clear_vertical_bands(bits: &mut [bool], w: usize, h: usize, lone: bool) {
+    let (c, lab, comps, bb) = closed_pieces(bits, w, h);
     let (wf, hf) = (w as f64, h as f64);
     let hit: Vec<bool> = bb
         .iter()
@@ -3328,6 +3421,29 @@ mod tests {
 
     // A dotted, slightly slanted scanner stripe along the bottom (#153) is whitened; text lines, which do not run across
     // the slot, and a rule in the middle are kept.
+    // #165: a margin line in pieces goes; the same pieces stay with ink outside them or right beside them (a picture's border)
+    #[test]
+    fn broken_margin_line_cleared_only_when_alone() {
+        let (w, h) = (1000, 2000);
+        let fill = |bits: &mut Vec<bool>, x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).for_each(|y| bits[y * w + x0..y * w + x1].fill(true));
+        let mut page = vec![false; w * h];
+        fill(&mut page, 200, 700, 300, 1700); // text block
+        for k in 0..4 {
+            fill(&mut page, 900, 910, 100 + k * 450, 400 + k * 450); // 4 pieces of 15 %
+        }
+        let run = |mut bits: Vec<bool>| {
+            clear_broken_lines(&mut bits, w, h, 1800);
+            (bits[200 * w + 905], bits[1000 * w + 400])
+        };
+        assert_eq!(run(page.clone()), (false, true));
+        let mut outside = page.clone();
+        fill(&mut outside, 950, 990, 100, 1700);
+        assert_eq!(run(outside), (true, true));
+        let mut beside = page.clone();
+        fill(&mut beside, 700, 892, 100, 1800);
+        assert_eq!(run(beside), (true, true));
+    }
+
     #[test]
     fn horizontal_edge_stripe_cleared_text_kept() {
         let (w, h) = (480usize, 400usize);
