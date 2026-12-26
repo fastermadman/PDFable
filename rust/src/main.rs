@@ -3,6 +3,7 @@
 //   pdfable [--rotate] [--crop] [--split auto|off|N%] [--deskew] [--colour-pages LIST|all|none] input.pdf [output.pdf] [threshold%=60] [dpi=300]
 // MODE=images (as pdfable.sh) = --colour-pages all: every page colour JPEG, default output <input>.shrunk.pdf.
 // PROGRESS_FILE=<path>: one line per finished page is appended (droplet). --page-count input.pdf prints the page count.
+// --progress FILE|- (#141) writes progress and results as JSON lines (docs/progress.md, src/progress.rs).
 // --text input.pdf (#134, experiment) prints Markdown from the PDF's own text layer, with ItsWiz's page markers; a report per page
 // goes to stderr (src/text.rs).
 // --classify input.pdf prints one letter per page, D (digital: visible text) or S (scan), for the caller to decide (#281).
@@ -23,6 +24,8 @@
 //   PDFABLE_OSD=tesseract   orientation by Tesseract OSD (as bash) instead of the own detector (#30); --osd-eval prints its accuracy
 //                           (EVAL_UPRIGHT=1: the input pages are upright, no Tesseract truth; #45)
 // --detect-eval a.pdf [b.pdf ...] prints candidate picture/colour signals per page and tile as TSV (#43, docs/rust-port.md section 4).
+#[macro_use]
+mod progress;
 mod text;
 use hayro::hayro_interpret::font::Glyph;
 use hayro::hayro_interpret::hayro_syntax::Pdf;
@@ -248,6 +251,7 @@ fn main() {
                 Some("off") => false,
                 _ => die("--mineru-figures auto|off"),
             },
+            "--progress" => progress::open(it.next().map_or_else(|| die("--progress FILE|-"), String::as_str)).unwrap_or_else(|e| die(&e)),
             "--page-count" => count = true,
             "--classify" => classify = true,
             "--text" => text_md = true,
@@ -276,6 +280,10 @@ fn main() {
         cfg.rotate = false;
     }
 
+    if progress::on() && (count || classify || text_md || eval) {
+        die("--progress only works when converting a PDF");
+    }
+    progress::input(input);
     let data = Arc::new(std::fs::read(input).unwrap_or_else(|e| die(&format!("{input}: {e}"))));
     let n = Pdf::new(data.clone()).unwrap_or_else(|e| die(&format!("{input}: {e:?}"))).pages().len();
     if count {
@@ -314,6 +322,7 @@ fn main() {
         die(&format!("--colour-pages: page {} but the input has {n} pages", p + 1));
     }
     let t0 = Instant::now();
+    progress::start(n);
 
     // Pass A: geometry per page. Only needed for crop/split, or to find the page skew first.
     let geometry = cfg.crop || cfg.split != Split::Off || cfg.rotate || (cfg.deskew && cfg.deskew_first);
@@ -376,6 +385,7 @@ fn main() {
         if let Some(f) = &progress {
             let _ = writeln!(f.lock().unwrap(), "{}", i + 1);
         }
+        progress::page(i + 1);
         r
     })
     .into_iter()
@@ -418,7 +428,7 @@ fn main() {
             .collect();
         let bytes = write_slots(&jp, cfg.dpi, &[], &[]);
         std::fs::write(path, &bytes).unwrap_or_else(|e| die(&format!("{path}: {e}")));
-        println!("colour copy: {} B: {path}", bytes.len());
+        say!("colour copy: {} B: {path}", bytes.len());
     }
     let texts = if cfg.mineru.is_empty() { vec![] } else { mineru_text(&cfg.mineru, &slots, cfg.dpi) };
     // #114/#126: MinerU's figures in colour over the 1-bit page, cut from PDFable's own colour rendering of the input with
@@ -449,20 +459,24 @@ fn main() {
     let figs: Vec<Vec<Fig>> = figs.into_iter().map(|f| f.0).collect();
     if !figs.is_empty() {
         let (k, b) = figs.iter().flatten().fold((0, 0), |(k, b), f| (k + 1, b + f.data.len()));
-        println!("--mineru: {k} figures in colour, {b} B, {grown} grown to the picture's edge; {flat} boxes without real colour kept as the page's 1-bit");
+        say!("--mineru: {k} figures in colour, {b} B, {grown} grown to the picture's edge; {flat} boxes without real colour kept as the page's 1-bit");
     }
     let pdf = write_slots(&slots, cfg.dpi, &texts, &figs);
     let (in_len, out_len) = (data.len(), pdf.len());
     if out_len >= in_len && cfg.colour.is_empty() && cfg.mineru.is_empty() {  // #76: colour pages were asked for, so a bigger file is expected
-        println!("Not smaller ({in_len} B is already small) — no file written");
+        say!("Not smaller ({in_len} B is already small) — no file written");
+        progress::result(None, in_len, out_len, &[]);
         return;
     }
     std::fs::write(&output, pdf).unwrap_or_else(|e| die(&format!("{output}: {e}")));
-    println!("{in_len} B -> {out_len} B: {output}");
+    say!("{in_len} B -> {out_len} B: {output}");
     if !review.is_empty() {
         let l: Vec<String> = review.iter().map(|i| (i + 1).to_string()).collect();
         eprintln!("Warning: pages look like double pages but no confident gutter was found — left unsplit: {}", l.join(","));
         eprintln!("Check these by hand, or re-run with --split <N%> to force a gutter position.");
+    }
+    progress::result(Some(&output), in_len, out_len, &review.iter().map(|i| i + 1).collect::<Vec<_>>());
+    if !review.is_empty() {
         std::process::exit(2);
     }
 }
@@ -1351,6 +1365,7 @@ fn compose(slots: Vec<(u32, u32, Vec<u8>, [usize; 2])>, colour: &[bool]) -> Vec<
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
+    progress::error(msg);
     std::process::exit(1)
 }
 
